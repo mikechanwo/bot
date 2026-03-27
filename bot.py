@@ -163,6 +163,8 @@ load_dotenv()  # 加载 .env 文件
 
 # Polymarket API 配置
 POLYMARKET_API_KEY = os.getenv("POLYMARKET_API_KEY", "")
+POLYMARKET_API_SECRET = os.getenv("POLYMARKET_API_SECRET", "")
+POLYMARKET_API_PASSPHRASE = os.getenv("POLYMARKET_API_PASSPHRASE", "")
 POLYMARKET_PRIVATE_KEY = os.getenv("POLYMARKET_PRIVATE_KEY", "")
 POLYMARKET_WALLET_ADDRESS = os.getenv("POLYMARKET_WALLET_ADDRESS", "")
 
@@ -750,41 +752,124 @@ class PolymarketClient:
     
     BASE_URL = "https://clob.polymarket.com"
     
-    def __init__(self, api_key: str, private_key: str, wallet_address: str):
+    def __init__(self, api_key: str, private_key: str, wallet_address: str, api_secret: str = None, api_passphrase: str = None):
         self.api_key = api_key
         self.private_key = private_key
         self.wallet_address = wallet_address
+        self.api_secret = api_secret
+        self.api_passphrase = api_passphrase
+        
+        # 基础头
         self.headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}"
         }
+        
+        # 如果有完整的 API 凭证，使用 X-API 头
+        if api_secret and api_passphrase:
+            import base64
+            import hashlib
+            import hmac
+            import time
+            
+            timestamp = str(int(time.time() * 1000))
+            message = timestamp + "GET" + "/markets"  # 示例路径
+            
+            # 确保 secret 是正确的 base64 格式
+            try:
+                secret_bytes = base64.b64decode(api_secret)
+                signature = base64.b64encode(
+                    hmac.new(
+                        secret_bytes,
+                        message.encode('utf-8'),
+                        hashlib.sha256
+                    ).digest()
+                ).decode('utf-8')
+                
+                self.headers.update({
+                    "X-API-KEY": api_key,
+                    "X-API-SIGNATURE": signature,
+                    "X-API-TIMESTAMP": timestamp,
+                    "X-API-PASSPHRASE": api_passphrase
+                })
+                print("🔐 使用完整 API 凭证认证")
+            except Exception as e:
+                print(f"⚠️ 无法生成完整 API 头，使用简单认证: {e}")
+                self.headers["Authorization"] = f"Bearer {api_key}"
+        else:
+            # 回退到简单认证
+            self.headers["Authorization"] = f"Bearer {api_key}"
+            print("🔐 使用简单 Bearer Token 认证")
+    
+    def _get_full_headers(self, method: str, path: str, body: str = ""):
+        """为特定请求生成完整的 API 头"""
+        if not self.api_secret or not self.api_passphrase:
+            return self.headers
+        
+        import base64
+        import hashlib
+        import hmac
+        import time
+        
+        timestamp = str(int(time.time() * 1000))
+        message = timestamp + method.upper() + path + body
+        
+        try:
+            # 确保 secret 是正确的 base64 格式
+            secret_bytes = base64.b64decode(self.api_secret)
+            signature = base64.b64encode(
+                hmac.new(
+                    secret_bytes,
+                    message.encode('utf-8'),
+                    hashlib.sha256
+                ).digest()
+            ).decode('utf-8')
+            
+            return {
+                "Content-Type": "application/json",
+                "X-API-KEY": self.api_key,
+                "X-API-SIGNATURE": signature,
+                "X-API-TIMESTAMP": timestamp,
+                "X-API-PASSPHRASE": self.api_passphrase
+            }
+        except Exception as e:
+            print(f"⚠️ 生成完整 API 头失败: {e}")
+            return self.headers
     
     async def get_markets(self, event_id: str = None):
         """获取市场信息"""
         url = f"{self.BASE_URL}/markets"
+        path = "/markets"
         params = {}
         if event_id:
             params["event_id"] = event_id
         
+        headers = self._get_full_headers("GET", path)
+        
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, headers=self.headers) as resp:
+            async with session.get(url, params=params, headers=headers) as resp:
                 return await resp.json()
     
     async def get_order_book(self, condition_id: str):
         """获取订单簿"""
         url = f"{self.BASE_URL}/orderbook/{condition_id}"
+        path = f"/orderbook/{condition_id}"
+        
+        headers = self._get_full_headers("GET", path)
         
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=self.headers) as resp:
+            async with session.get(url, headers=headers) as resp:
                 return await resp.json()
     
     async def get_fills(self, condition_id: str):
         """获取成交记录"""
         url = f"{self.BASE_URL}/fills"
+        path = "/fills"
         params = {"conditionId": condition_id}
         
+        headers = self._get_full_headers("GET", path)
+        
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, headers=self.headers) as resp:
+            async with session.get(url, params=params, headers=headers) as resp:
                 return await resp.json()
     
     async def place_order(self, condition_id: str, side: str, amount: float, price: float = None):
@@ -801,9 +886,13 @@ class PolymarketClient:
         }
         
         url = f"{self.BASE_URL}/orders"
+        path = "/orders"
+        
+        # 使用正确的头
+        headers = self._get_full_headers("POST", path, json.dumps(order_data))
         
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=order_data, headers=self.headers) as resp:
+            async with session.post(url, json=order_data, headers=headers) as resp:
                 return await resp.json()
     
     async def cancel_orders(self, order_ids: list):
@@ -993,7 +1082,9 @@ class TradingBot:
         self.poly_client = PolymarketClient(
             api_key=POLYMARKET_API_KEY,
             private_key=POLYMARKET_PRIVATE_KEY,
-            wallet_address=POLYMARKET_WALLET_ADDRESS
+            wallet_address=POLYMARKET_WALLET_ADDRESS,
+            api_secret=POLYMARKET_API_SECRET,
+            api_passphrase=POLYMARKET_API_PASSPHRASE
         )
         self.btc_provider = BTCDataprovider()
         # self.ai_predictor = AIPredictor()  # 注释掉，使用外部信号
@@ -1181,13 +1272,33 @@ class TradingBot:
             return False, "", "无概率数据"
         
         yes_price = probabilities.get("yes_price", 0.5)
+        no_price = probabilities.get("no_price", 0.5)
         
-        # 概率判断
+        # 获取 AI 信心值（从 decision_signal.json）
+        try:
+            signal_file = "decision_signal.json"
+            if os.path.exists(signal_file):
+                with open(signal_file, 'r', encoding='utf-8') as f:
+                    signal_data = json.load(f)
+                ai_confidence = signal_data.get("confidence", 0)
+                ai_prediction = signal_data.get("prediction", "")
+            else:
+                ai_confidence = 0
+                ai_prediction = ""
+        except:
+            ai_confidence = 0
+            ai_prediction = ""
+        
+        # 激进模式：当 AI 信心值足够高时，降低交易门槛
+        aggressive_mode = ai_confidence >= 0.55  # 使用新的 AI 门槛
+        
         if prediction == "UP":
             # 预测涨 -> 买 Yes
             if yes_price < 0.5 - MIN_PROBABILITY_DIFF:
                 # 市场价格比 50% 低，有价值
                 return True, "Buy", f"Yes 价格 {yes_price:.2%} 有价值"
+            elif aggressive_mode and yes_price <= 0.51:  # 激进模式：只要价格 ≤ 51% 就交易
+                return True, "Buy", f"激进模式: Yes 价格 {yes_price:.2%} (AI信心: {ai_confidence:.1%})"
             elif yes_price > 0.5 + MIN_PROBABILITY_DIFF:
                 # 市场价格太高，不买
                 return False, "", f"Yes 价格 {yes_price:.2%} 太高"
@@ -1196,9 +1307,10 @@ class TradingBot:
         
         elif prediction == "DOWN":
             # 预测跌 -> 买 No
-            no_price = probabilities.get("no_price", 0.5)
             if no_price < 0.5 - MIN_PROBABILITY_DIFF:
                 return True, "Buy", f"No 价格 {no_price:.2%} 有价值"
+            elif aggressive_mode and no_price <= 0.51:  # 激进模式：只要价格 ≤ 51% 就交易
+                return True, "Buy", f"激进模式: No 价格 {no_price:.2%} (AI信心: {ai_confidence:.1%})"
             elif no_price > 0.5 + MIN_PROBABILITY_DIFF:
                 return False, "", f"No 价格 {no_price:.2%} 太高"
             else:
