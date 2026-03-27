@@ -40,7 +40,7 @@ def load_json_file(path, default):
 
 
 def save_json_file(path, data):
-    with open(path, "w") as f:
+    with open(path, "w", encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
@@ -148,7 +148,7 @@ def write_status(bot=None, market_info=None, btc_data=None, prediction=None, pro
         }
         if extra:
             status.update(extra)
-        with open(STATUS_FILE, 'w') as f:
+        with open(STATUS_FILE, 'w', encoding='utf-8') as f:
             json.dump(status, f, indent=2, ensure_ascii=False)
     except Exception as e:
         print(f"写入状态失败: {e}")
@@ -224,25 +224,33 @@ async def get_condition_id_from_market(client, market_input: str) -> Optional[di
         
         print(f"🔍 查找市场: {slug}")
         
-        # 尝试通过 API 获取市场信息
+        # 修复：使用 Gamma API 而不是 CLOB API
+        # CLOB API 的 /markets?eventSlug= 端点经常返回错误的 NCAAB 市场
+        # Gamma API 更可靠：https://gamma-api.polymarket.com/markets/slug/{slug}
+        
+        gamma_url = f"https://gamma-api.polymarket.com/markets/slug/{slug}"
+        
         async with aiohttp.ClientSession() as session:
-            # 方法1: 通过 eventSlug 查询
-            url = f"{client.BASE_URL}/markets"
-            params = {"eventSlug": slug}
-            
-            async with session.get(url, params=params, headers=client.headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            async with session.get(gamma_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    markets = data.get('data', []) if isinstance(data, dict) else data
+                    market_data = await resp.json()
                     
-                    # 优先找 accepting_orders 的市场
-                    for m in markets:
-                        if m.get('accepting_orders') or m.get('active'):
-                            return {
-                                'condition_id': m.get('condition_id'),
-                                'question': m.get('question'),
-                                'market_slug': m.get('market_slug'),
-                            }
+                    condition_id = market_data.get('conditionId')
+                    if condition_id:
+                        return {
+                            'condition_id': condition_id,
+                            'question': market_data.get('question', 'Unknown'),
+                            'market_slug': slug,
+                            'accepting_orders': market_data.get('acceptingOrders', False),
+                            'active': market_data.get('active', False),
+                            'data': market_data
+                        }
+                    else:
+                        print(f"❌ Gamma API 未返回 conditionId")
+                        return None
+                else:
+                    print(f"❌ Gamma API 请求失败: {resp.status}")
+                    return None
                     
                     # 返回第一个
                     if markets:
@@ -307,6 +315,359 @@ async def get_condition_id_from_market(client, market_input: str) -> Optional[di
         return None
 
 # ==================== 辅助函数 ====================
+
+def generate_btc_slug(interval_minutes=5, offset=0, use_et_time=True):
+    """生成 BTC 市场 slug
+    interval_minutes: 5 或 15 分钟
+    offset: 0=当前, 1=下一个, -1=上一个
+    use_et_time: 是否使用美东时间（Polymarket 标准）
+    """
+    import time
+    from datetime import datetime, timezone, timedelta
+    
+    current_time = int(time.time())
+    
+    if use_et_time:
+        # 转换为美东时间（UTC-5，考虑夏令时）
+        # 简化：Polymarket 使用 UTC 时间戳，但市场按 ET 时间显示
+        # 实际上 slug 中的时间戳是 UTC 的 15 分钟倍数
+        pass
+    
+    interval = interval_minutes * 60
+    
+    # 计算目标时间段的结束时间戳（UTC）
+    # Polymarket 使用结束时间戳，不是开始时间
+    interval_end = ((current_time // interval) + 1 + offset) * interval
+    
+    # 生成 slug 格式: btc-updown-{interval}m-{timestamp}
+    slug = f"btc-updown-{interval_minutes}m-{interval_end}"
+    
+    return slug, interval_end
+
+def calculate_next_trading_slot(interval_minutes=5, min_minutes_remaining=5):
+    """计算下一个可交易的时间段
+    min_minutes_remaining: 最少剩余分钟数（避免交易即将关闭的市场）
+    """
+    import time
+    from datetime import datetime, timezone
+    
+    current_time = int(time.time())
+    interval = interval_minutes * 60
+    
+    # 计算当前时间段的结束时间
+    current_slot_end = ((current_time // interval) + 1) * interval
+    
+    # 计算剩余时间（秒）
+    seconds_remaining = current_slot_end - current_time
+    minutes_remaining = seconds_remaining / 60
+    
+    print(f"   当前时间段结束: {datetime.fromtimestamp(current_slot_end, tz=timezone.utc)} (UTC)")
+    print(f"   剩余时间: {minutes_remaining:.1f} 分钟")
+    
+    if minutes_remaining < min_minutes_remaining:
+        # 剩余时间不足，使用下一个时间段
+        print(f"   ⚠️ 剩余时间不足 {min_minutes_remaining} 分钟，切换到下一个时间段")
+        next_slot_end = current_slot_end + interval
+        return next_slot_end, interval_minutes
+    else:
+        # 使用当前时间段
+        return current_slot_end, interval_minutes
+
+def get_next_btc_market_slug(min_minutes_remaining=5):
+    """获取下一个 BTC 市场 slug（考虑最小剩余时间）"""
+    import time
+    from datetime import datetime, timezone
+    
+    # 优先尝试 5m 市场
+    print("🔍 计算下一个可交易的 BTC 市场...")
+    
+    # 检查 5m 市场
+    slot_end_5m, interval_5m = calculate_next_trading_slot(5, min_minutes_remaining)
+    slug_5m = f"btc-updown-5m-{slot_end_5m}"
+    
+    print(f"   5m 市场候选: {slug_5m}")
+    print(f"     结束时间: {datetime.fromtimestamp(slot_end_5m, tz=timezone.utc)} (UTC)")
+    
+    # 检查 15m 市场
+    slot_end_15m, interval_15m = calculate_next_trading_slot(15, min_minutes_remaining)
+    slug_15m = f"btc-updown-15m-{slot_end_15m}"
+    
+    print(f"   15m 市场候选: {slug_15m}")
+    print(f"     结束时间: {datetime.fromtimestamp(slot_end_15m, tz=timezone.utc)} (UTC)")
+    
+    # 优先返回 5m 市场
+    return slug_5m, slug_15m, slot_end_5m, slot_end_15m
+
+async def get_next_btc_15m_market(session: aiohttp.ClientSession = None):
+    """
+    自动寻找下一个 15 分钟 BTC 涨跌盘口 (Up/Down)
+    直接检查生成的 slug，而不是搜索
+    """
+    import time
+    from datetime import datetime, timezone
+    import aiohttp
+    
+    print("🔍 查找 BTC 15m 市场...")
+    
+    # 1. 生成当前和未来几个 15m 市场的 slug
+    current_time = int(time.time())
+    interval = 15 * 60
+    
+    # 尝试当前和未来的时间段（最多尝试3个）
+    for offset in range(0, 3):
+        interval_end = ((current_time // interval) + 1 + offset) * interval
+        slug = f"btc-updown-15m-{interval_end}"
+        
+        print(f"   尝试: {slug}")
+        print(f"     结束时间: {datetime.fromtimestamp(interval_end, tz=timezone.utc)} (UTC)")
+        
+        # 2. 直接检查该 slug 是否存在
+        market_url = f"https://gamma-api.polymarket.com/markets/slug/{slug}"
+        
+        try:
+            if session is None:
+                session = aiohttp.ClientSession()
+                close_session = True
+            else:
+                close_session = False
+            
+            async with session.get(market_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status == 200:
+                    market_data = await resp.json()
+                    
+                    # 检查市场状态
+                    active = market_data.get("active", False)
+                    accepting_orders = market_data.get("acceptingOrders", False)
+                    closed = market_data.get("closed", False)
+                    condition_id = market_data.get("conditionId")
+                    
+                    if condition_id:
+                        print(f"     ✅ 市场存在")
+                        print(f"        活跃: {active}, 接受订单: {accepting_orders}, 已关闭: {closed}")
+                        
+                        if active and accepting_orders and not closed:
+                            # 获取 tokens 信息
+                            tokens = market_data.get("tokens", [])
+                            yes_token = None
+                            no_token = None
+                            
+                            for token in tokens:
+                                outcome = token.get("outcome", "").lower()
+                                if "yes" in outcome or "up" in outcome:
+                                    yes_token = token
+                                elif "no" in outcome or "down" in outcome:
+                                    no_token = token
+                            
+                            print(f"     🎉 找到可交易市场!")
+                            
+                            result = {
+                                "condition_id": condition_id,
+                                "slug": slug,
+                                "question": market_data.get("question", "BTC 15m Market"),
+                                "tokens": tokens,
+                                "yes_token": yes_token,
+                                "no_token": no_token,
+                                "active": active,
+                                "accepting_orders": accepting_orders,
+                                "closed": closed,
+                                "data": market_data,
+                                "end_time": interval_end
+                            }
+                            
+                            if close_session:
+                                await session.close()
+                            
+                            return result
+                        else:
+                            print(f"     ⚠️ 市场不可交易")
+                    else:
+                        print(f"     ❌ 未找到 condition_id")
+                elif resp.status == 404:
+                    print(f"     ❌ 市场不存在 (404)")
+                else:
+                    print(f"     ❌ HTTP {resp.status}")
+                    
+        except Exception as e:
+            print(f"     ❌ 请求失败: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        if close_session and session:
+            await session.close()
+    
+    print("❌ 未找到活跃的 BTC 15m 市场")
+    return None
+async def get_next_btc_5m_market(session: aiohttp.ClientSession = None):
+    """
+    自动寻找下一个 5 分钟 BTC 涨跌盘口 (Up/Down)
+    直接检查生成的 slug，而不是搜索
+    """
+    import time
+    from datetime import datetime, timezone
+    import aiohttp
+    
+    print("🔍 查找 BTC 5m 市场...")
+    
+    # 1. 生成当前和未来几个 5m 市场的 slug
+    current_time = int(time.time())
+    interval = 5 * 60
+    
+    # 尝试当前和未来的时间段（最多尝试3个）
+    for offset in range(0, 3):
+        interval_end = ((current_time // interval) + 1 + offset) * interval
+        slug = f"btc-updown-5m-{interval_end}"
+        
+        print(f"   尝试: {slug}")
+        print(f"     结束时间: {datetime.fromtimestamp(interval_end, tz=timezone.utc)} (UTC)")
+        
+        # 2. 直接检查该 slug 是否存在
+        market_url = f"https://gamma-api.polymarket.com/markets/slug/{slug}"
+        
+        try:
+            if session is None:
+                session = aiohttp.ClientSession()
+                close_session = True
+            else:
+                close_session = False
+            
+            async with session.get(market_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status == 200:
+                    market_data = await resp.json()
+                    
+                    # 检查市场状态
+                    active = market_data.get("active", False)
+                    accepting_orders = market_data.get("acceptingOrders", False)
+                    closed = market_data.get("closed", False)
+                    condition_id = market_data.get("conditionId")
+                    
+                    if condition_id:
+                        print(f"     ✅ 市场存在")
+                        print(f"        活跃: {active}, 接受订单: {accepting_orders}, 已关闭: {closed}")
+                        
+                        if active and accepting_orders and not closed:
+                            # 获取 tokens 信息
+                            tokens = market_data.get("tokens", [])
+                            yes_token = None
+                            no_token = None
+                            
+                            for token in tokens:
+                                outcome = token.get("outcome", "").lower()
+                                if "yes" in outcome or "up" in outcome:
+                                    yes_token = token
+                                elif "no" in outcome or "down" in outcome:
+                                    no_token = token
+                            
+                            print(f"     🎉 找到可交易市场!")
+                            
+                            result = {
+                                "condition_id": condition_id,
+                                "slug": slug,
+                                "question": market_data.get("question", "BTC 5m Market"),
+                                "tokens": tokens,
+                                "yes_token": yes_token,
+                                "no_token": no_token,
+                                "active": active,
+                                "accepting_orders": accepting_orders,
+                                "closed": closed,
+                                "data": market_data,
+                                "end_time": interval_end
+                            }
+                            
+                            if close_session:
+                                await session.close()
+                            
+                            return result
+                        else:
+                            print(f"     ⚠️ 市场不可交易")
+                    else:
+                        print(f"     ❌ 未找到 condition_id")
+                elif resp.status == 404:
+                    print(f"     ❌ 市场不存在 (404)")
+                else:
+                    print(f"     ❌ HTTP {resp.status}")
+                    
+        except Exception as e:
+            print(f"     ❌ 请求失败: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        if close_session and session:
+            await session.close()
+    
+    print("❌ 未找到活跃的 BTC 5m 市场")
+    return None
+async def find_active_btc_market(client, interval_minutes=5, max_attempts=3, min_minutes_remaining=5):
+    """查找活跃的 BTC 市场（考虑最小剩余时间）"""
+    import time
+    from datetime import datetime, timezone
+    
+    print(f"🔍 查找活跃的 BTC {interval_minutes}m 市场 (最少剩余 {min_minutes_remaining} 分钟)...")
+    
+    # 计算当前时间
+    current_time = int(time.time())
+    interval = interval_minutes * 60
+    
+    # 尝试当前和未来的几个时间段
+    for offset in range(0, max_attempts):
+        slug, interval_end = generate_btc_slug(interval_minutes, offset)
+        
+        # 计算剩余时间
+        seconds_remaining = interval_end - current_time
+        minutes_remaining = seconds_remaining / 60
+        
+        print(f"   尝试: {slug}")
+        print(f"     结束时间: {datetime.fromtimestamp(interval_end, tz=timezone.utc)} (UTC)")
+        print(f"     剩余时间: {minutes_remaining:.1f} 分钟")
+        
+        # 检查剩余时间是否足够
+        if minutes_remaining < min_minutes_remaining:
+            print(f"     ⚠️ 剩余时间不足 {min_minutes_remaining} 分钟，跳过")
+            continue
+        
+        # 使用 Gamma API 检查市场
+        gamma_url = f"https://gamma-api.polymarket.com/markets/slug/{slug}"
+        
+        try:
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                async with session.get(gamma_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        market_data = await resp.json()
+                        
+                        active = market_data.get('active', False)
+                        accepting_orders = market_data.get('acceptingOrders', False)
+                        closed = market_data.get('closed', False)
+                        condition_id = market_data.get('conditionId')
+                        
+                        if condition_id:
+                            print(f"     ✅ 市场存在")
+                            print(f"        活跃: {active}, 接受订单: {accepting_orders}, 已关闭: {closed}")
+                            
+                            if active and accepting_orders and not closed:
+                                print(f"     🎉 找到可交易市场!")
+                                return {
+                                    'condition_id': condition_id,
+                                    'question': market_data.get('question', 'BTC Market'),
+                                    'market_slug': slug,
+                                    'accepting_orders': accepting_orders,
+                                    'active': active,
+                                    'data': market_data,
+                                    'minutes_remaining': minutes_remaining,
+                                    'end_time': interval_end
+                                }
+                            else:
+                                print(f"     ⚠️ 市场不可交易")
+                        else:
+                            print(f"     ❌ 未找到 condition_id")
+                    elif resp.status == 404:
+                        print(f"     ❌ 市场不存在 (404)")
+                    else:
+                        print(f"     ❌ HTTP {resp.status}")
+        except Exception as e:
+            print(f"     ❌ 请求失败: {e}")
+    
+    print(f"❌ 未找到活跃的 BTC {interval_minutes}m 市场")
+    return None
 
 async def find_active_btc_5m_market(client) -> Optional[dict]:
     """查找当前活跃的 BTC 5m 市场"""
@@ -631,7 +992,7 @@ class TradingBot:
             wallet_address=POLYMARKET_WALLET_ADDRESS
         )
         self.btc_provider = BTCDataprovider()
-        self.ai_predictor = AIPredictor()
+        # self.ai_predictor = AIPredictor()  # 注释掉，使用外部信号
         
         # 历史数据
         self.price_history = []
@@ -643,7 +1004,58 @@ class TradingBot:
             "losing_trades": 0,
             "total_profit": 0.0
         }
+        
+        # 市场状态
+        self.current_market_info = None
+        self.market_expired = False
+        self.last_market_switch_time = 0
+        self.market_switch_count = 0
+        self.session = None  # aiohttp session
     
+    async def update_market(self):
+        """更新当前市场信息（动态查找活跃市场）"""
+        import time
+        
+        # 检查是否需要更新市场（每5分钟或市场过期时）
+        current_time = time.time()
+        time_since_last_switch = current_time - self.last_market_switch_time
+        
+        # 如果市场已过期或超过5分钟未更新，则查找新市场
+        if self.market_expired or time_since_last_switch > 300:
+            print("🔄 更新市场信息...")
+            
+            # 创建 session（如果不存在）
+            if self.session is None:
+                import aiohttp
+                self.session = aiohttp.ClientSession()
+            
+            # 优先查找 5m 市场
+            market_info = await get_next_btc_5m_market(self.session)
+            
+            if not market_info:
+                # 回退到 15m 市场
+                print("⚠️ 未找到 5m 市场，尝试 15m 市场...")
+                market_info = await get_next_btc_15m_market(self.session)
+            
+            if market_info:
+                self.current_market_info = market_info
+                self.market_expired = False
+                self.last_market_switch_time = current_time
+                self.market_switch_count += 1
+                
+                print(f"✅ 市场更新成功:")
+                print(f"   {market_info.get('question')}")
+                print(f"   Condition ID: {market_info.get('condition_id')}")
+                print(f"   Slug: {market_info.get('slug')}")
+                
+                return market_info
+            else:
+                print("❌ 无法找到活跃市场")
+                return None
+        
+        # 如果市场未过期且不需要更新，返回当前市场
+        return self.current_market_info
+
     async def get_market_info(self, market_id: str) -> Optional[dict]:
         """获取市场详情和当前概率"""
         try:
@@ -661,51 +1073,97 @@ class TradingBot:
             return None
     
     async def get_current_probabilities(self, condition_id: str) -> Optional[dict]:
-        """获取当前 Yes/No 概率"""
+        """获取当前 Yes/No 概率（使用 Gamma API）"""
         try:
-            # 先尝试用 market API 获取价格
+            # 方法1：使用 Gamma API 获取市场数据
+            # 我们需要通过 condition_id 找到对应的市场 slug
+            # 先尝试从当前市场信息中获取
+            if hasattr(self, 'current_market_info') and self.current_market_info:
+                market_data = self.current_market_info.get('data')
+                if market_data:
+                    # 从 Gamma API 数据中提取价格
+                    outcome_prices = market_data.get('outcomePrices')
+                    if outcome_prices and isinstance(outcome_prices, str):
+                        try:
+                            prices = json.loads(outcome_prices)
+                            if len(prices) >= 2:
+                                yes_price = float(prices[0])
+                                no_price = float(prices[1])
+                                
+                                # 获取最佳买卖价
+                                best_bid = market_data.get('bestBid')
+                                best_ask = market_data.get('bestAsk')
+                                
+                                return {
+                                    "yes_price": yes_price,
+                                    "no_price": no_price,
+                                    "best_bid": float(best_bid) if best_bid else yes_price,
+                                    "best_ask": float(best_ask) if best_ask else yes_price
+                                }
+                        except:
+                            pass
+            
+            # 方法2：如果当前市场信息不可用，尝试通过 Gamma API 搜索
             async with aiohttp.ClientSession() as session:
-                url = f"{self.poly_client.BASE_URL}/markets/{condition_id}"
-                async with session.get(url, headers=self.poly_client.headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
-                        market = await resp.json()
-                        tokens = market.get('tokens', [])
-                        
-                        yes_price = None
-                        no_price = None
-                        
-                        for t in tokens:
-                            outcome = t.get('outcome', '').lower()
-                            price = float(t.get('price', 0))
-                            if 'yes' in outcome:
-                                yes_price = price
-                            elif 'no' in outcome:
-                                no_price = price
-                        
-                        if yes_price is not None and no_price is not None:
-                            return {
-                                "yes_price": yes_price,
-                                "no_price": no_price,
-                            }
-            
-            # 如果 market API 失败，尝试 orderbook
-            orderbook = await self.poly_client.get_order_book(condition_id)
-            
-            # 计算最佳买卖价
-            yes_bids = orderbook.get("bids", [])  # 买 Yes 的单
-            yes_asks = orderbook.get("asks", [])  # 卖 Yes 的单
-            
-            if yes_bids and yes_asks:
-                best_bid = float(yes_bids[0][0])  # 最高买价
-                best_ask = float(yes_asks[0][0])  # 最低卖价
-                mid_price = (best_bid + best_ask) / 2
+                # 搜索包含该 condition_id 的市场
+                search_url = f"https://gamma-api.polymarket.com/markets"
+                params = {"conditionId": condition_id}
                 
-                return {
-                    "yes_price": mid_price,
-                    "no_price": 1 - mid_price,
-                    "best_bid": best_bid,
-                    "best_ask": best_ask
-                }
+                async with session.get(search_url, params=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        markets = await resp.json()
+                        if markets and len(markets) > 0:
+                            market_data = markets[0]
+                            
+                            # 提取价格
+                            outcome_prices = market_data.get('outcomePrices')
+                            if outcome_prices and isinstance(outcome_prices, str):
+                                try:
+                                    prices = json.loads(outcome_prices)
+                                    if len(prices) >= 2:
+                                        yes_price = float(prices[0])
+                                        no_price = float(prices[1])
+                                        
+                                        best_bid = market_data.get('bestBid')
+                                        best_ask = market_data.get('bestAsk')
+                                        
+                                        return {
+                                            "yes_price": yes_price,
+                                            "no_price": no_price,
+                                            "best_bid": float(best_bid) if best_bid else yes_price,
+                                            "best_ask": float(best_ask) if best_ask else yes_price
+                                        }
+                                except:
+                                    pass
+            
+            # 方法3：回退到 CLOB API（可能失败）
+            try:
+                orderbook = await self.poly_client.get_order_book(condition_id)
+                
+                if orderbook and 'bids' in orderbook and 'asks' in orderbook:
+                    yes_bids = orderbook.get("bids", [])
+                    yes_asks = orderbook.get("asks", [])
+                    
+                    if yes_bids and yes_asks:
+                        best_bid = float(yes_bids[0][0])
+                        best_ask = float(yes_asks[0][0])
+                        mid_price = (best_bid + best_ask) / 2
+                        
+                        return {
+                            "yes_price": mid_price,
+                            "no_price": 1 - mid_price,
+                            "best_bid": best_bid,
+                            "best_ask": best_ask
+                        }
+            except Exception as e:
+                error_msg = str(e)
+                if "404" in error_msg or "Not Found" in error_msg:
+                    print(f"⚠️ 市场已过期 (404)，需要切换到新市场")
+                    # 这里可以触发市场切换逻辑
+                    # 例如: self.market_expired = True
+                else:
+                    print(f"⚠️ CLOB API 错误: {error_msg}")
+                
         except Exception as e:
             print(f"❌ 获取概率失败: {e}")
         return None
@@ -791,16 +1249,47 @@ class TradingBot:
             if len(self.price_history) > 100:
                 self.price_history.pop(0)
         
-        # 2. AI 预测
+        # 2. AI 预测（使用外部信号）
         print("\n🔮 Step 2: AI 预测...")
-        prediction = await self.ai_predictor.predict(btc_data, self.price_history)
+        
+        # 使用外部信号
+        import json
+        prediction = "HOLD"
+        try:
+            with open("decision_signal.json", "r") as f:
+                signal_data = json.load(f)
+                prediction = signal_data.get("prediction", "HOLD")
+                print(f"   使用外部信号: {prediction}")
+        except Exception as e:
+            print(f"   读取外部信号失败: {e}")
+            prediction = "HOLD"
         
         # 3. 获取市场概率
         print("\n📈 Step 3: 获取 Polymarket 概率...")
         probabilities = await self.get_current_probabilities(condition_id)
-        if probabilities:
-            print(f"   Yes 价格: {probabilities['yes_price']:.2%}")
-            print(f"   No 价格: {probabilities['no_price']:.2%}")
+        
+        # 检查市场是否过期
+        if probabilities is None:
+            print(f"   ❌ 无法获取概率，市场可能已过期")
+            self.market_expired = True
+            
+            # 写入状态
+            write_status(
+                bot=self,
+                market_info=None,
+                btc_data=btc_data,
+                prediction=prediction,
+                probabilities=None,
+                decision="MARKET_EXPIRED",
+                error="市场已过期，等待下一轮更新"
+            )
+            
+            print(f"\n⚠️ 市场已过期，跳过本轮交易")
+            print(f"📊 统计: 总交易 {self.stats['total_trades']} 笔")
+            return
+        
+        print(f"   Yes 价格: {probabilities['yes_price']:.2%}")
+        print(f"   No 价格: {probabilities['no_price']:.2%}")
         
         # 4. 判断是否交易
         print("\n🎯 Step 4: 判断是否交易...")
@@ -842,11 +1331,11 @@ class TradingBot:
         )
     
     async def run_forever(self, interval_seconds: int = 300):
-        """持续运行"""
+        """持续运行（使用动态市场查找）"""
         market_input = BTC_UPDOWN_MARKET_ID
         
         print(f"""
-🤖 Polymarket BTC 5m 交易 Bot 启动!
+🤖 Polymarket BTC 交易 Bot 启动!
         
 配置:
   - 下注金额: ${BET_AMOUNT}
@@ -854,38 +1343,48 @@ class TradingBot:
   - 最小概率差: {MIN_PROBABILITY_DIFF:.1%}
   - 止损: {'开启' if STOP_LOSS_ENABLED else '关闭'}
   - 运行间隔: {interval_seconds} 秒
-  - 市场: {market_input}
+  - 市场模式: {'自动扫描' if market_input == 'auto' else '指定市场'}
         
 按 Ctrl+C 停止
         """)
         
-        if not market_input:
-            print("❌ 未配置市场 ID!")
-            print("   在 .env 中设置 BTC_UPDOWN_MARKET_ID")
-            print("   可以是: URL、slug 或 Condition ID")
-            return
-        
         current_condition_id = None
+        current_market_slug = None
         
         while True:
             try:
-                # 获取/刷新 Condition ID
-                market_info = await get_condition_id_from_market(self.poly_client, market_input)
+                # 动态查找活跃市场
+                market_info = None
+                
+                if market_input and market_input != "auto":
+                    # 使用配置的市场
+                    market_info = await get_condition_id_from_market(self.poly_client, market_input)
+                else:
+                    # 使用新的动态市场查找
+                    market_info = await self.update_market()
                 
                 if market_info:
                     condition_id = market_info['condition_id']
+                    market_slug = market_info.get('slug', '')
                     
-                    if condition_id != current_condition_id:
+                    if condition_id != current_condition_id or market_slug != current_market_slug:
                         current_condition_id = condition_id
+                        current_market_slug = market_slug
                         print(f"\n🆕 市场已连接: {market_info.get('question', 'Unknown')}")
                         print(f"   Condition ID: {condition_id}")
+                        print(f"   Market Slug: {market_slug}")
                     
                     await self.run_cycle(None, condition_id)
                 else:
-                    print(f"\n⚠️ 无法获取市场信息: {market_input}")
+                    print(f"\n⚠️ 无法获取市场信息")
+                    # 等待较短时间后重试
+                    await asyncio.sleep(60)
+                    continue
                     
             except Exception as e:
                 print(f"❌ 循环出错: {e}")
+                import traceback
+                traceback.print_exc()
             
             print(f"\n😴 等待 {interval_seconds} 秒...")
             await asyncio.sleep(interval_seconds)
@@ -1147,7 +1646,7 @@ class PaperReplayBot:
             "不是实际下单。",
         ]
 
-        with open(REPORT_FILE, "w") as f:
+        with open(REPORT_FILE, "w", encoding='utf-8') as f:
             f.write("\n".join(lines) + "\n")
 
     async def run(self):
@@ -1905,7 +2404,7 @@ class ContinuousPaperTradingBot:
         else:
             lines.append("- 暂无模拟成交")
 
-        with open(REPORT_FILE, "w") as f:
+        with open(REPORT_FILE, "w", encoding='utf-8') as f:
             f.write("\n".join(lines) + "\n")
 
     def update_status_file(self, signal: dict, focus_market: Optional[dict], decision: str, reason: str, error: Optional[str] = None, trading_enabled: Optional[bool] = None):
