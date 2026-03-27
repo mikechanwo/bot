@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUNTIME_DIR="$ROOT_DIR/.runtime"
 BOT_PID_FILE="$RUNTIME_DIR/paper_bot.pid"
-SERVER_PID_FILE="$RUNTIME_DIR/status_server.pid"
+SERVER_PID_FILE="$RUNTIME_DIR/web_bridge.pid"
 BOT_LOG="$RUNTIME_DIR/paper_bot.log"
 SERVER_LOG="$RUNTIME_DIR/status_server.log"
 
@@ -102,7 +102,7 @@ launch_bg() {
 BOT_PID="$(launch_bg "$BOT_LOG" python3 -u bot.py)"
 echo "$BOT_PID" >"$BOT_PID_FILE"
 
-SERVER_PID="$(launch_bg "$SERVER_LOG" python3 -u status_server.py)"
+SERVER_PID="$(launch_bg "$SERVER_LOG" python3 -u web_bridge.py)"
 echo "$SERVER_PID" >"$SERVER_PID_FILE"
 
 sleep 2
