@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUNTIME_DIR="$ROOT_DIR/.runtime"
 BOT_PID_FILE="$RUNTIME_DIR/paper_bot.pid"
-SERVER_PID_FILE="$RUNTIME_DIR/web_bridge.pid"
 
 stop_pid_file() {
     local pid_file="$1"
@@ -30,7 +29,6 @@ stop_port_listener() {
 }
 
 stop_pid_file "$BOT_PID_FILE"
-stop_pid_file "$SERVER_PID_FILE"
 stop_port_listener 8889
 
-echo "模拟交易与监控服务已停止"
+echo "✅ 交易 Bot 与网页监控服务已停止"

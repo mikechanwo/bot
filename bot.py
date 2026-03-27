@@ -13,6 +13,8 @@ import calendar
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -156,6 +158,8 @@ def write_status(bot=None, market_info=None, btc_data=None, prediction=None, pro
 # ==================== 配置 ====================
 
 load_dotenv()  # 加载 .env 文件
+
+
 
 # Polymarket API 配置
 POLYMARKET_API_KEY = os.getenv("POLYMARKET_API_KEY", "")
@@ -2899,6 +2903,24 @@ class ContinuousPaperTradingBot:
 
 async def main():
     """主入口"""
+    # 1. 启动背景监控网页 (status_server.py)
+    print("⏳ 正在背景启动监控服务器 (status_server.py)...")
+    try:
+        # 使用目前的 Python 路径启动另一个进程
+        subprocess.Popen(
+            [sys.executable, "status_server.py"], 
+            stdout=subprocess.DEVNULL, 
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        )
+        print("🚀 网页监控已就绪: http://localhost:8889")
+    except Exception as e:
+        print(f"⚠️ 无法启动监控服务器: {e}")
+    
+    # 2. 启动机器人交易逻辑
+    mode = TRADING_MODE
+    print(f"🤖 启动交易机器人 [模式: {mode}]...")
+    
     if TRADING_MODE == "paper_replay":
         print(f"🧪 当前模式: {TRADING_MODE}")
         print(f"🎯 目标市场: {BTC_UPDOWN_MARKET_ID}")
@@ -2929,4 +2951,9 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n👋 使用者手动停止机器人")
+    except Exception as e:
+        print(f"\n❌ 程序发生错误: {e}")

@@ -99,13 +99,11 @@ launch_bg() {
     echo "$!"
 }
 
+# 现在只需要启动一个进程，bot.py 会自己启动 Flask 服务器
 BOT_PID="$(launch_bg "$BOT_LOG" python3 -u bot.py)"
 echo "$BOT_PID" >"$BOT_PID_FILE"
 
-SERVER_PID="$(launch_bg "$SERVER_LOG" python3 -u web_bridge.py)"
-echo "$SERVER_PID" >"$SERVER_PID_FILE"
-
-sleep 2
+sleep 3
 
 if ! kill -0 "$BOT_PID" 2>/dev/null; then
     echo "Bot 启动失败"
@@ -113,15 +111,13 @@ if ! kill -0 "$BOT_PID" 2>/dev/null; then
     exit 1
 fi
 
-if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "监控服务启动失败"
-    tail -n 50 "$SERVER_LOG" || true
-    exit 1
-fi
-
-echo "模拟交易已启动"
+echo "✅ 交易 Bot 已启动（包含网页监控界面）"
 echo "Bot PID: $BOT_PID"
-echo "Server PID: $SERVER_PID"
 echo "Dashboard: http://localhost:8889"
 echo "Bot Log: $BOT_LOG"
-echo "Server Log: $SERVER_LOG"
+echo ""
+echo "📊 监控界面包含："
+echo "   - 实时 BTC 价格和市场数据"
+echo "   - AI 决策信号和交易记录"
+echo "   - 模拟/真实交易余额"
+echo "   - 交易控制和配置"
