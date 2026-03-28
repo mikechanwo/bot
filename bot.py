@@ -9,7 +9,10 @@
 """
 
 import asyncio
+import base64
 import calendar
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -766,11 +769,6 @@ class PolymarketClient:
         
         # 如果有完整的 API 凭证，使用 X-API 头
         if api_secret and api_passphrase:
-            import base64
-            import hashlib
-            import hmac
-            import time
-            
             timestamp = str(int(time.time() * 1000))
             message = timestamp + "GET" + "/markets"  # 示例路径
             
@@ -805,11 +803,6 @@ class PolymarketClient:
         if not self.api_secret or not self.api_passphrase:
             return self.headers
         
-        import base64
-        import hashlib
-        import hmac
-        import time
-        
         timestamp = str(int(time.time() * 1000))
         message = timestamp + method.upper() + path + body
         
@@ -833,6 +826,8 @@ class PolymarketClient:
             }
         except Exception as e:
             print(f"⚠️ 生成完整 API 头失败: {e}")
+            # 返回基础头作为回退
+            return self.headers
             return self.headers
     
     async def get_markets(self, event_id: str = None):
@@ -898,9 +893,12 @@ class PolymarketClient:
     async def cancel_orders(self, order_ids: list):
         """取消订单"""
         url = f"{self.BASE_URL}/orders"
+        path = "/orders"
+        
+        headers = self._get_full_headers("DELETE", path, json.dumps({"orderIDs": order_ids}))
         
         async with aiohttp.ClientSession() as session:
-            async with session.delete(url, json={"orderIDs": order_ids}, headers=self.headers) as resp:
+            async with session.delete(url, json={"orderIDs": order_ids}, headers=headers) as resp:
                 return await resp.json()
 
 
